@@ -142,6 +142,14 @@ EXTENSION_TO_LANGUAGE: dict[str, str] = {
     ".v": "verilog",
     ".vh": "verilog",
     ".sql": "sql",
+    # HTML — Vue/Svelte-style extraction. Inline ``<script>`` blocks are
+    # delegated to the JavaScript parser so every function/class inside gets
+    # its own node with line numbers offset to the .html file. Id-anchored
+    # ``<div>`` / ``<section>`` / ``<article>`` elements emit ``DocSection``
+    # nodes so hand-authored single-page docs (HLDs, design briefs, READMEs
+    # rendered to HTML) become semantic-searchable by section id and content.
+    ".html": "html",
+    ".htm": "html",
 }
 
 # Shebang interpreter → language mapping for extension-less Unix scripts.
@@ -907,6 +915,10 @@ class CodeParser:
         if language == "vue":
             return self._parse_vue(path, source)
 
+        # HTML: extract <script> blocks (Vue-style) + id-anchored sections.
+        if language == "html":
+            return self._parse_html(path, source)
+
         # Svelte SFCs: same approach as Vue — extract <script> blocks
         if language == "svelte":
             return self._parse_svelte(path, source)
@@ -1103,6 +1115,143 @@ class CodeParser:
                         line=edge.line,
                     ))
 
+        return all_nodes, all_edges
+
+    def _parse_html(
+        self, path: Path, source: bytes,
+    ) -> tuple[list[NodeInfo], list[EdgeInfo]]:
+        """Parse a stand-alone HTML document.
+
+        Two extraction concerns:
+
+        * **Inline scripts** — every ``<script>`` block is parsed with the
+          JavaScript grammar, exactly like ``_parse_vue`` does. Every
+          function / class / call edge inside the script gets its own node,
+          with ``line_start`` / ``line_end`` offset to the position of the
+          ``<script>`` block within the .html file. This is what makes a
+          large hand-authored single-page document (HLD, design brief,
+          README rendered to HTML) navigable: ``recomputeActiveSection``
+          ends up at a precise line range, not buried in a 6 KLOC blob.
+
+        * **Id-anchored sections** — ``<div id="…">`` / ``<section id="…">``
+          / ``<article id="…">`` emit ``DocSection`` nodes (one per
+          element). These are the navigation anchors a sidebar typically
+          links to. Each ``DocSection`` carries ``html_id`` in its ``extra``
+          field plus a line range, so ``semantic_search`` can resolve
+          "where is the cover section" or "where does §17 start" without
+          a grep round-trip.
+
+        Inline ``<style>`` blocks are deliberately **not** extracted —
+        CRG has no CSS grammar plumbed in yet, and a line-range-only stub
+        would have negligible value. If/when a CSS extractor lands this
+        method should be extended.
+        """
+        html_parser = self._get_parser("html")
+        if not html_parser:
+            return [], []
+
+        tree = html_parser.parse(source)
+        file_path_str = str(path)
+        test_file = _is_test_file(file_path_str)
+
+        all_nodes: list[NodeInfo] = [NodeInfo(
+            kind="File",
+            name=file_path_str,
+            file_path=file_path_str,
+            line_start=1,
+            line_end=source.count(b"\n") + 1,
+            language="html",
+            is_test=test_file,
+        )]
+        all_edges: list[EdgeInfo] = []
+
+        def _extract_script(script_node) -> None:
+            raw_text = next(
+                (c for c in script_node.children if c.type == "raw_text"),
+                None,
+            )
+            if not raw_text or not raw_text.text:
+                return
+            js_parser = self._get_parser("javascript")
+            if not js_parser:
+                return
+            line_offset = raw_text.start_point[0]  # 0-based line of raw_text start
+            js_tree = js_parser.parse(raw_text.text)
+            import_map, defined_names = self._collect_file_scope(
+                js_tree.root_node, "javascript", raw_text.text,
+            )
+            nodes: list[NodeInfo] = []
+            edges: list[EdgeInfo] = []
+            self._extract_from_tree(
+                js_tree.root_node, raw_text.text, "javascript",
+                file_path_str, nodes, edges,
+                import_map=import_map, defined_names=defined_names,
+            )
+            for n in nodes:
+                if n.kind == "File":
+                    continue   # outer File node already covers the document
+                n.line_start += line_offset
+                n.line_end += line_offset
+                n.language = "html"
+            for e in edges:
+                e.line += line_offset
+            all_nodes.extend(n for n in nodes if n.kind != "File")
+            all_edges.extend(edges)
+
+        def _maybe_section(element_node) -> None:
+            start_tag = next(
+                (c for c in element_node.children if c.type == "start_tag"),
+                None,
+            )
+            if not start_tag:
+                return
+            tag_name: Optional[str] = None
+            element_id: Optional[str] = None
+            for child in start_tag.children:
+                if child.type == "tag_name":
+                    tag_name = child.text.decode("utf-8", errors="replace")
+                elif child.type == "attribute":
+                    attr_name = None
+                    attr_value = None
+                    for a in child.children:
+                        if a.type == "attribute_name":
+                            attr_name = a.text.decode(
+                                "utf-8", errors="replace",
+                            )
+                        elif a.type == "quoted_attribute_value":
+                            for v in a.children:
+                                if v.type == "attribute_value":
+                                    attr_value = v.text.decode(
+                                        "utf-8", errors="replace",
+                                    )
+                    if attr_name == "id":
+                        element_id = attr_value
+            if tag_name not in ("div", "section", "article") or not element_id:
+                return
+            all_nodes.append(NodeInfo(
+                kind="DocSection",
+                name=f"#{element_id}",
+                file_path=file_path_str,
+                line_start=element_node.start_point[0] + 1,
+                line_end=element_node.end_point[0] + 1,
+                language="html",
+                is_test=test_file,
+                extra={"html_id": element_id},
+            ))
+
+        def _walk(node) -> None:
+            for child in node.children:
+                t = child.type
+                if t == "script_element":
+                    _extract_script(child)
+                    continue
+                if t == "element":
+                    _maybe_section(child)
+                    _walk(child)
+                else:
+                    _walk(child)
+
+        _walk(tree.root_node)
         return all_nodes, all_edges
 
     def _parse_svelte(

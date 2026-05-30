@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Sample HTML Document for CRG parser</title>
+  <style>
+    body { font-family: sans-serif; }
+    .section { padding: 12px; }
+  </style>
+</head>
+<body>
+<nav id="sidebar">
+  <ul>
+    <li><a href="#cover">Cover</a></li>
+    <li><a href="#s1">Section 1</a></li>
+    <li><a href="#s2">Section 2</a></li>
+  </ul>
+</nav>
+
+<main>
+  <div class="cover" id="cover">
+    <h1>Sample Document</h1>
+  </div>
+
+  <div class="section" id="s1">
+    <h2>1. Introduction</h2>
+    <p>Body text of section 1.</p>
+  </div>
+
+  <section id="s2">
+    <h2>2. Details</h2>
+    <p>Body text of section 2.</p>
+  </section>
+
+  <article id="appendix">
+    <h2>Appendix</h2>
+  </article>
+</main>
+
+<script>
+import { ref } from './lib.js'
+
+const counter = ref(0)
+
+function increment() {
+  counter.value++
+}
+
+function onClick(event) {
+  console.log(event.target)
+  increment()
+}
+
+class Tracker {
+  constructor() {
+    this.events = []
+  }
+  push(e) {
+    this.events.push(e)
+  }
+}
+</script>
+
+</body>
+</html>

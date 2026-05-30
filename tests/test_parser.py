@@ -473,6 +473,90 @@ class TestCodeParser:
         func_names = {f.name for f in funcs}
         assert "greet" in func_names
 
+    # --- HTML tests ---
+
+    def test_detect_language_html(self):
+        assert self.parser.detect_language(Path("doc.html")) == "html"
+        assert self.parser.detect_language(Path("doc.htm")) == "html"
+
+    def test_parse_html_file(self):
+        nodes, edges = self.parser.parse_file(FIXTURES / "sample_html.html")
+
+        # File node tagged language=html
+        file_nodes = [n for n in nodes if n.kind == "File"]
+        assert len(file_nodes) == 1
+        assert file_nodes[0].language == "html"
+
+        # Functions inside <script> should be extracted
+        funcs = [n for n in nodes if n.kind == "Function"]
+        func_names = {f.name for f in funcs}
+        assert "increment" in func_names
+        assert "onClick" in func_names
+
+        # Classes inside <script> should be extracted
+        classes = [n for n in nodes if n.kind == "Class"]
+        class_names = {c.name for c in classes}
+        assert "Tracker" in class_names
+
+    def test_parse_html_doc_sections(self):
+        """Id-anchored div / section / article elements emit DocSection nodes."""
+        nodes, _ = self.parser.parse_file(FIXTURES / "sample_html.html")
+        sections = [n for n in nodes if n.kind == "DocSection"]
+        section_ids = {(n.extra or {}).get("html_id") for n in sections}
+        # div#cover, div#s1, section#s2, article#appendix
+        assert section_ids == {"cover", "s1", "s2", "appendix"}
+        # name format is "#<id>" for easy hash-link cross-referencing
+        section_names = {n.name for n in sections}
+        assert "#cover" in section_names
+        assert "#s1" in section_names
+
+    def test_parse_html_line_numbers_offset(self):
+        """Function line numbers should reflect their position in the .html file."""
+        nodes, _ = self.parser.parse_file(FIXTURES / "sample_html.html")
+        increments = [
+            n for n in nodes
+            if n.kind == "Function" and n.name == "increment"
+        ]
+        assert len(increments) == 1
+        # increment() lives inside the <script> block which starts well below
+        # line 30 of the fixture — never line 1 of the parsed script blob.
+        assert increments[0].line_start > 30
+
+    def test_parse_html_nodes_have_html_language(self):
+        """All extracted nodes from the HTML doc should be tagged language=html."""
+        nodes, _ = self.parser.parse_file(FIXTURES / "sample_html.html")
+        for node in nodes:
+            assert node.language == "html"
+
+    def test_parse_html_no_script(self):
+        """HTML file with no <script> still produces File + DocSection nodes."""
+        source = (
+            b"<!DOCTYPE html>\n"
+            b"<html><body>\n"
+            b'<div id="readme">No scripts here.</div>\n'
+            b"</body></html>\n"
+        )
+        path = Path("no_script.html")
+        nodes, _ = self.parser.parse_bytes(path, source)
+        kinds = {n.kind for n in nodes}
+        assert "File" in kinds
+        assert "DocSection" in kinds
+        assert "Function" not in kinds
+
+    def test_parse_html_only_id_anchored_sections(self):
+        """Plain <div> without id should NOT emit a DocSection."""
+        source = (
+            b"<!DOCTYPE html>\n"
+            b"<html><body>\n"
+            b"<div>no id here</div>\n"
+            b'<div id="real-section">id here</div>\n'
+            b"</body></html>\n"
+        )
+        nodes, _ = self.parser.parse_bytes(Path("ids.html"), source)
+        sections = [n for n in nodes if n.kind == "DocSection"]
+        assert len(sections) == 1
+        assert (sections[0].extra or {}).get("html_id") == "real-section"
+
     # --- Dart tests ---
 
     def test_detect_language_dart(self):
